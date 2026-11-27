@@ -703,6 +703,21 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
     window.dataLayer.push({ event: 'cta_click', cta: name });
   }
 
+  // Where this visitor came from. An ad click's tags (gclid, utm_…) are only on the
+  // URL of the first page view, so they are remembered for 90 days: a visitor who
+  // comes back later by typing the address is still credited to the ad. A newer
+  // tagged visit replaces the older one.
+  const firstTouch = (() => {
+    const now = { utm: Object.fromEntries(new URLSearchParams(location.search)), referrer: document.referrer, at: Date.now() };
+    const tagged = Object.keys(now.utm).some(k => /^(utm_|gclid$|gbraid$|wbraid$|fbclid$|gad_)/.test(k));
+    try {
+      const saved = JSON.parse(localStorage.getItem('cg_source') || 'null');
+      const fresh = saved && Date.now() - saved.at < 90 * 864e5;
+      if (tagged || !fresh) { localStorage.setItem('cg_source', JSON.stringify(now)); return now; }
+      return saved;
+    } catch (e) { return now; }
+  })();
+
   // Form submit (hero + modal) POSTs to /api/lead
   async function handleSubmit(form) {
     const fd = new FormData(form);
@@ -720,8 +735,8 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
       source: form.dataset.source || 'unknown',
       eventId,
       pageUrl: location.href,
-      referrer: document.referrer,
-      utm: Object.fromEntries(new URLSearchParams(location.search))
+      referrer: firstTouch.referrer,
+      utm: firstTouch.utm
     };
     const btn = form.querySelector('button[type=submit]');
     const original = btn.textContent;

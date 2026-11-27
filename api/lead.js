@@ -11,6 +11,25 @@ import crypto from 'node:crypto';
 // source was given a shared secret.
 const CRM_TIMEOUT_MS = 8000;
 
+// Where the visitor came from, in plain words, worked out from the landing URL and
+// the referrer. Google Ads adds gclid (or gbraid/wbraid on iPhones) to every ad click
+// by itself; Meta adds fbclid. Anything else is only as good as the link's utm tags.
+function leadSource(payload) {
+  const utm = payload.utm || {};
+  const src = String(utm.utm_source || '').toLowerCase();
+  const medium = String(utm.utm_medium || '').toLowerCase();
+  let refHost = '';
+  try { refHost = new URL(payload.referrer).hostname.replace(/^www\./, ''); } catch { /* no referrer */ }
+  if (utm.gclid || utm.gbraid || utm.wbraid || utm.gad_source || utm.gad_campaignid) return 'Google Ads';
+  if (/^(fb|ig|facebook|instagram|meta)$/.test(src) || (utm.fbclid && /paid|cpc|ads?/.test(medium))) return 'Meta ads';
+  if (src) return utm.utm_source + (utm.utm_medium ? ' / ' + utm.utm_medium : '');
+  if (utm.fbclid) return 'Facebook / Instagram (link, not tagged as an ad)';
+  if (/(^|\.)google\./.test(refHost)) return 'Google search (not an ad)';
+  if (/(^|\.)(bing|duckduckgo|yahoo)\./.test(refHost)) return 'Search: ' + refHost;
+  if (refHost && !/(^|\.)ciaogreen\.com$/.test(refHost)) return 'Link from ' + refHost;
+  return 'Direct / unknown';
+}
+
 // Field names the CRM already understands (name, company, phone, email, city,
 // sqft, message). Everything else is stored with the record as extra detail.
 function crmPayload(payload, eventId) {
@@ -18,7 +37,9 @@ function crmPayload(payload, eventId) {
   const sqft = parseInt(String(payload.spaceSize || '').replace(/[^0-9]/g, ''), 10);
   const out = {
     id: eventId, // lets the CRM drop a retried copy of the same enquiry
-    page: 'quote.ciaogreen.com',
+    // Shown beside "Website" in the CRM's Data list, so the source is visible at a glance
+    page: 'quote.ciaogreen.com · ' + leadSource(payload),
+    created_time: new Date().toISOString(),
     name: payload.fullName,
     company: payload.company,
     phone: (payload.phone || '').replace(/\D/g, ''),
@@ -27,8 +48,9 @@ function crmPayload(payload, eventId) {
     sqft: Number.isFinite(sqft) ? sqft : undefined,
     message: payload.message || undefined,
     form_name: payload.source || undefined,
-    platform: utm.utm_source || undefined,
-    campaign_name: utm.utm_campaign || undefined,
+    platform: leadSource(payload),
+    campaign_name: utm.utm_campaign || (utm.gad_campaignid ? 'Google Ads campaign ID ' + utm.gad_campaignid : undefined),
+    keyword: utm.utm_term || undefined,
     page_url: payload.pageUrl || undefined,
     referrer: payload.referrer || undefined
   };
@@ -132,6 +154,8 @@ async function sendNotificationEmail(payload, crmLead, crmFailed, ip) {
     </table>
     <div style="padding:14px 24px 6px;font-size:12px;color:#888;letter-spacing:.5px;">SOURCE</div>
     <table style="width:100%;border-collapse:collapse;">
+      ${row('Came from', `<strong>${leadSource(payload)}</strong>`)}
+      ${row('Google Ads campaign ID', fmt(utm.gad_campaignid))}
       ${row('UTM source', fmt(utm.utm_source))}
       ${row('UTM medium', fmt(utm.utm_medium))}
       ${row('UTM campaign', fmt(utm.utm_campaign))}
