@@ -1,8 +1,8 @@
 # Ciao Green — Commercial Landing Page
 
-A production-ready landing page for Ciao Green's commercial interior business. Static HTML + Tailwind on the front-end, one Vercel serverless function on the back-end that connects to Zoho CRM (India DC), Google Analytics 4, Google Ads (via GTM), and Meta Ads (Pixel + Conversions API).
+A production-ready landing page for Ciao Green's commercial interior business. Static HTML + Tailwind on the front-end, one Vercel serverless function on the back-end that connects to the ciaogreen CRM (India DC), Google Analytics 4, Google Ads (via GTM), and Meta Ads (Pixel + Conversions API).
 
-You own everything. The repo lives in your GitHub. The deploy lives in your Vercel. The CRM is your Zoho. No agency, no developer, no third party can lock you out.
+You own everything. The repo lives in your GitHub. The deploy lives in your Vercel. Leads land in your own CRM (crm.ciaogreen.com). No agency, no developer, no third party can lock you out.
 
 ---
 
@@ -14,7 +14,7 @@ ciaogreen-lp/
 ├── thank-you.html     # Post-submit page (noindex)
 ├── privacy.html       # DPDP-compliant privacy policy
 ├── api/
-│   └── lead.js        # Serverless form handler (Zoho + GA4 + Meta CAPI + fallback)
+│   └── lead.js        # Serverless form handler (ciaogreen CRM + Meta CAPI + email + fallback)
 ├── robots.txt
 ├── sitemap.xml
 ├── vercel.json        # Deploy + security headers
@@ -55,24 +55,11 @@ You now own the code.
 
 You now own the hosting.
 
-### Step 3 — Generate Zoho CRM credentials (5 min)
+### Step 3 — Connect the CRM (2 min)
 
-1. Log in to **Zoho CRM**.
-2. **Setup → Developer Space → APIs → Self Client** → **Create**.
-3. Copy the **Client ID** and **Client Secret**.
-4. Click **Generate Code** → scope: `ZohoCRM.modules.leads.CREATE,ZohoCRM.modules.leads.READ` → time: `10 minutes` → click Create.
-5. Copy the **grant token** that appears.
-6. In a terminal, run (replace placeholders):
-   ```bash
-   curl -X POST "https://accounts.zoho.in/oauth/v2/token" \
-     -d "client_id=YOUR_CLIENT_ID" \
-     -d "client_secret=YOUR_CLIENT_SECRET" \
-     -d "grant_type=authorization_code" \
-     -d "code=YOUR_GRANT_TOKEN"
-   ```
-   You'll get back a `refresh_token`. **Save this — it never expires.**
-
-> If you'd rather not touch the terminal, ask any Zoho admin partner — this is a 10-minute job they do daily.
+1. Log in to **crm.ciaogreen.com** as an admin → **Integrations** → add a **Website** lead source for this page.
+2. Copy its webhook address into Vercel as `CRM_WEBHOOK_URL` (Step 5). The address ends in a secret token, so keep it out of the code.
+3. If you gave the lead source a shared secret, add it as `CRM_FORM_SECRET` too.
 
 ### Step 4 — Set up Google Analytics 4 (5 min)
 
@@ -133,7 +120,7 @@ The page already pushes `lead_submit` to the dataLayer with the right fields whe
 ## Testing checklist
 
 - [ ] Open the live URL on your phone — page renders, sticky bottom bar works.
-- [ ] Submit the form with a test name — lead appears in Zoho CRM under Leads.
+- [ ] Submit the form with a test name — lead appears in the CRM (crm.ciaogreen.com) under Data.
 - [ ] In GA4 → Realtime, see the `generate_lead` event.
 - [ ] In Meta Events Manager → Test Events (with `META_TEST_EVENT_CODE` set), see the `Lead` event with `event_id`.
 - [ ] In Google Ads → Tools → Conversions, see the conversion tracked.

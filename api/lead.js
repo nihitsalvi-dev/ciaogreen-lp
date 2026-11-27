@@ -1,76 +1,68 @@
 // Vercel serverless function — POST /api/lead
-// Handles: validation → Zoho CRM Lead create → Meta CAPI Lead → fallback Sheet
+// Handles: validation → ciaogreen CRM lead → Meta CAPI Lead → notification email → fallback Sheet
 // Deploys automatically on Vercel when this folder is connected to GitHub.
 
 import crypto from 'node:crypto';
 
-const ZOHO_DC = process.env.ZOHO_DC || 'in'; // 'in' | 'com' | 'eu' | 'au'
-const ZOHO_API = `https://www.zohoapis.${ZOHO_DC}/crm/v6/Leads`;
-const ZOHO_TOKEN_URL = `https://accounts.zoho.${ZOHO_DC}/oauth/v2/token`;
+// The in-house CRM (crm.ciaogreen.com) is the single place for all leads.
+// CRM_WEBHOOK_URL is the private address of the "Website" lead source created in
+// CRM → Integrations (it ends in a secret token, so it lives only in Vercel's
+// environment variables). CRM_FORM_SECRET is optional: set it only if that lead
+// source was given a shared secret.
+const CRM_TIMEOUT_MS = 8000;
 
-// Simple in-memory cache for the Zoho access token (per warm Lambda)
-let cachedAccessToken = null;
-let cachedAccessTokenExpiresAt = 0;
-
-async function getZohoAccessToken() {
-  if (cachedAccessToken && Date.now() < cachedAccessTokenExpiresAt - 60_000) {
-    return cachedAccessToken;
+// Field names the CRM already understands (name, company, phone, email, city,
+// sqft, message). Everything else is stored with the record as extra detail.
+function crmPayload(payload, eventId) {
+  const utm = payload.utm || {};
+  const sqft = parseInt(String(payload.spaceSize || '').replace(/[^0-9]/g, ''), 10);
+  const out = {
+    id: eventId, // lets the CRM drop a retried copy of the same enquiry
+    page: 'quote.ciaogreen.com',
+    name: payload.fullName,
+    company: payload.company,
+    phone: (payload.phone || '').replace(/\D/g, ''),
+    email: payload.email || undefined,
+    city: payload.city || undefined,
+    sqft: Number.isFinite(sqft) ? sqft : undefined,
+    message: payload.message || undefined,
+    form_name: payload.source || undefined,
+    platform: utm.utm_source || undefined,
+    campaign_name: utm.utm_campaign || undefined,
+    page_url: payload.pageUrl || undefined,
+    referrer: payload.referrer || undefined
+  };
+  // Ad source: utm_*, gclid, fbclid, gad_campaignid … exactly as they arrived on the URL
+  for (const [k, v] of Object.entries(utm)) {
+    if (typeof v === 'string' && v && !(k in out)) out[k] = v.slice(0, 500);
   }
-  const body = new URLSearchParams({
-    refresh_token: process.env.ZOHO_REFRESH_TOKEN,
-    client_id: process.env.ZOHO_CLIENT_ID,
-    client_secret: process.env.ZOHO_CLIENT_SECRET,
-    grant_type: 'refresh_token'
-  });
-  const r = await fetch(ZOHO_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body
-  });
-  if (!r.ok) throw new Error('Zoho token refresh failed: ' + r.status);
-  const j = await r.json();
-  cachedAccessToken = j.access_token;
-  cachedAccessTokenExpiresAt = Date.now() + (j.expires_in || 3600) * 1000;
-  return cachedAccessToken;
+  return out;
 }
 
-async function createZohoLead(payload) {
-  const token = await getZohoAccessToken();
-  const data = {
-    data: [{
-      Last_Name: payload.fullName || 'Unknown',
-      Company: payload.company || 'Unknown',
-      Phone: '+91' + (payload.phone || '').replace(/\D/g, ''),
-      Email: payload.email || null,
-      City: payload.city || null,
-      Description: [
-        payload.message ? 'Message: ' + payload.message : '',
-        payload.spaceSize ? 'Space: ' + payload.spaceSize : '',
-        payload.source ? 'Source: ' + payload.source : ''
-      ].filter(Boolean).join('\n'),
-      Lead_Source: 'Website - Landing Page',
-      Lead_Status: 'Not Contacted',
-      // Custom fields (create these in Zoho if you want them):
-      // Space_Size:  payload.spaceSize,
-      // UTM_Source:  payload.utm?.utm_source,
-      // UTM_Medium:  payload.utm?.utm_medium,
-      // UTM_Campaign:payload.utm?.utm_campaign
-    }],
-    trigger: ['workflow']
-  };
-  const r = await fetch(ZOHO_API, {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Zoho-oauthtoken ' + token,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(data)
-  });
-  const out = await r.json().catch(() => ({}));
-  if (!r.ok || out?.data?.[0]?.status !== 'success') {
-    throw new Error('Zoho lead create failed: ' + JSON.stringify(out));
+// Returns { id, status } where status is the CRM's own word: "created" or "merged".
+async function createCrmLead(payload, eventId) {
+  if (!process.env.CRM_WEBHOOK_URL) throw new Error('CRM_WEBHOOK_URL is not set');
+  const headers = { 'Content-Type': 'application/json' };
+  if (process.env.CRM_FORM_SECRET) headers['X-Form-Secret'] = process.env.CRM_FORM_SECRET;
+  let r;
+  try {
+    r = await fetch(process.env.CRM_WEBHOOK_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(crmPayload(payload, eventId)),
+      signal: AbortSignal.timeout(CRM_TIMEOUT_MS)
+    });
+  } catch (e) {
+    // Never let the error text out: it can carry the private address.
+    throw new Error('CRM not reachable (' + (e?.name || 'error') + ')');
   }
-  return out.data[0].details.id;
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('CRM refused the lead: HTTP ' + r.status);
+  // "duplicate" = the CRM already holds this exact enquiry (a retry); that is a success.
+  if (!['created', 'merged', 'duplicate'].includes(out.status) || !out.data_record_id) {
+    throw new Error('CRM did not store the lead: status ' + (out.status || 'unknown'));
+  }
+  return { id: out.data_record_id, status: out.status };
 }
 
 async function sendMetaCAPI(payload, eventId, ip, ua) {
@@ -108,7 +100,7 @@ async function sendMetaCAPI(payload, eventId, ip, ua) {
   }).catch(() => {});
 }
 
-async function sendNotificationEmail(payload, leadId, zohoFailed, ip) {
+async function sendNotificationEmail(payload, crmLead, crmFailed, ip) {
   if (!process.env.RESEND_API_KEY || !process.env.NOTIFICATION_EMAIL_TO) return;
 
   const utm = payload.utm || {};
@@ -116,7 +108,7 @@ async function sendNotificationEmail(payload, leadId, zohoFailed, ip) {
   const phone = (payload.phone || '').replace(/\D/g, '');
   const subjectName = payload.fullName || 'Unknown';
   const subjectCompany = payload.company ? ' / ' + payload.company : '';
-  const subject = `New lead: ${subjectName}${subjectCompany}${zohoFailed ? ' (Zoho FAILED — check fallback)' : ''}`;
+  const subject = `New lead: ${subjectName}${subjectCompany}${crmFailed ? ' (CRM FAILED — not in the CRM, add it by hand)' : ''}`;
 
   const row = (label, value) => `
     <tr>
@@ -152,8 +144,8 @@ async function sendNotificationEmail(payload, leadId, zohoFailed, ip) {
     </table>
     <div style="padding:14px 24px 6px;font-size:12px;color:#888;letter-spacing:.5px;">SYSTEM</div>
     <table style="width:100%;border-collapse:collapse;">
-      ${row('Zoho Lead ID', leadId ? `<a href="https://crm.zoho.in/crm/org/tab/Leads/${leadId}" style="color:#0f4d2e;">${leadId}</a>` : '— (failed, queued to fallback)')}
-      ${row('Zoho status', zohoFailed ? '<span style="color:#b00;">Failed — check fallback sheet</span>' : '<span style="color:#0a0;">Success</span>')}
+      ${row('CRM record', crmLead ? `<a href="https://crm.ciaogreen.com/" style="color:#0f4d2e;">#${crmLead.id}</a>` : '— (not in the CRM)')}
+      ${row('CRM status', crmFailed ? '<span style="color:#b00;">Failed — add this lead to the CRM by hand</span>' : `<span style="color:#0a0;">${crmLead.status === 'created' ? 'Added as a new record' : 'Merged into an existing record (same phone or email)'}</span>`)}
       ${row('IP', fmt(ip))}
       ${row('Submitted at', new Date().toISOString())}
     </table>
@@ -229,14 +221,15 @@ export default async function handler(req, res) {
   const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress;
   const ua = req.headers['user-agent'] || '';
 
-  // Try Zoho first; if it fails we still report success to the user and queue to fallback sheet.
-  let leadId = null;
-  let zohoFailed = false;
+  // Try the CRM first; if it fails we still report success to the visitor, flag it in
+  // the notification email and queue the lead to the fallback sheet.
+  let crmLead = null;
+  let crmFailed = false;
   try {
-    leadId = await createZohoLead(payload);
+    crmLead = await createCrmLead(payload, eventId);
   } catch (e) {
-    zohoFailed = true;
-    console.error('Zoho create failed', e);
+    crmFailed = true;
+    console.error('CRM lead failed:', e.message);
     await sendFallbackSheet(payload, e);
   }
 
@@ -246,18 +239,18 @@ export default async function handler(req, res) {
   // it and its made-up client_id gave every lead a second, source-less event.
   const [, emailSent] = await Promise.all([
     sendMetaCAPI(payload, eventId, ip, ua),
-    sendNotificationEmail(payload, leadId, zohoFailed, ip)
+    sendNotificationEmail(payload, crmLead, crmFailed, ip)
   ]);
 
   // If the lead reached neither the CRM nor the inbox, tell the visitor so they can WhatsApp/call instead
-  if (zohoFailed && !emailSent) {
+  if (crmFailed && !emailSent) {
     console.error('LEAD NOT DELIVERED', JSON.stringify({ name: payload.fullName, company: payload.company, phone: payload.phone }));
     return res.status(502).json({ ok: false, error: 'Lead could not be delivered' });
   }
 
   return res.status(200).json({
     ok: true,
-    leadId: leadId || ('fallback-' + eventId.slice(0, 8)),
-    zohoFailed
+    leadId: crmLead ? String(crmLead.id) : ('fallback-' + eventId.slice(0, 8)),
+    crmFailed
   });
 }
